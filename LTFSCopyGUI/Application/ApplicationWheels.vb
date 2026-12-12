@@ -53,8 +53,14 @@ End Class
 
 <Serializable>
 Public Class SettingImportExport
+    ' Every writer window is its own process with its own copy of the settings. _known holds what this process last
+    ' loaded or saved; SaveShared writes only what changed here since then, so the process closed last no longer puts
+    ' back its old values over what the others saved (2.024). Empty = everything counts as changed (an import).
+    Private Shared ReadOnly _known As New Dictionary(Of String, String)
+    Private _toWrite As SerializableDictionary(Of String, String)
     Public Property MySettings As SerializableDictionary(Of String, String)
         Get
+            If _toWrite IsNot Nothing Then Return _toWrite
             Dim result As New SerializableDictionary(Of String, String)
             For Each setting As Configuration.SettingsPropertyValue In My.Settings.PropertyValues
                 If setting.PropertyValue IsNot Nothing Then result.Add(setting.Name, SerializationHelper.GetSerializeString(setting.PropertyValue))
@@ -63,17 +69,95 @@ Public Class SettingImportExport
         End Get
         Set(value As SerializableDictionary(Of String, String))
             For Each setting As String In value.Keys
-
-                My.Settings.PropertyValues.Item(setting).PropertyValue = SerializationHelper.FromSerializeString(value(setting))
+                Dim target As Configuration.SettingsPropertyValue = My.Settings.PropertyValues.Item(setting)
+                ' A setting only another version has: it used to stop the load at this point.
+                If target IsNot Nothing Then target.PropertyValue = SerializationHelper.FromSerializeString(value(setting))
             Next
+            _known.Clear()
             My.Settings.Save()
         End Set
     End Property
-    Public Shared Function GetSerializedText() As String
+    ''' <summary>My.Settings was just read from user.config: config.xml, where it exists, has the last word.</summary>
+    Friend Shared Sub LoadShared()
+        WithConfigLock(
+            Sub()
+                If File.Exists(My.Settings.cfgFile) Then
+                    Try
+                        LoadFromFile(My.Settings.cfgFile)
+                    Catch
+                    End Try
+                Else
+                    Remember(New SettingImportExport().MySettings)
+                End If
+            End Sub)
+    End Sub
+    ''' <summary>Puts the settings this process changed into config.xml and leaves the others as the file has them.</summary>
+    Friend Shared Sub SaveShared()
+        WithConfigLock(
+            Sub()
+                Dim mine As SerializableDictionary(Of String, String) = New SettingImportExport().MySettings
+                Dim merged As SerializableDictionary(Of String, String) = ReadValues(My.Settings.cfgFile)
+                If merged Is Nothing Then
+                    merged = mine
+                Else
+                    For Each setting As Configuration.SettingsProperty In My.Settings.Properties
+                        Dim now As String = Nothing, before As String = Nothing
+                        mine.TryGetValue(setting.Name, now)
+                        _known.TryGetValue(setting.Name, before)
+                        If String.Equals(now, before) AndAlso merged.ContainsKey(setting.Name) Then Continue For
+                        If now Is Nothing Then merged.Remove(setting.Name) Else merged(setting.Name) = now
+                    Next
+                End If
+                File.WriteAllText(My.Settings.cfgFile, GetSerializedText(merged))
+                Remember(mine)
+            End Sub)
+    End Sub
+    Private Shared Sub Remember(values As SerializableDictionary(Of String, String))
+        _known.Clear()
+        For Each item As KeyValuePair(Of String, String) In values
+            _known(item.Key) = item.Value
+        Next
+    End Sub
+    ''' <summary>The values in a settings file, not applied; Nothing if there is no readable one.</summary>
+    Private Shared Function ReadValues(fileName As String) As SerializableDictionary(Of String, String)
+        If Not File.Exists(fileName) Then Return Nothing
+        Try
+            Using reader As Xml.XmlReader = Xml.XmlReader.Create(New StringReader(File.ReadAllText(fileName)),
+                                                                 New Xml.XmlReaderSettings With {.IgnoreWhitespace = True})
+                If Not reader.ReadToFollowing(NameOf(MySettings)) Then Return Nothing
+                Dim values As New SerializableDictionary(Of String, String)
+                values.ReadXml(reader)
+                Return values
+            End Using
+        Catch ex As Exception When TypeOf ex Is Xml.XmlException OrElse TypeOf ex Is InvalidOperationException OrElse
+                                   TypeOf ex Is ArgumentException
+            Return Nothing
+        End Try
+    End Function
+    ''' <summary>One process at a time reads or writes the config of this folder. After 5 s it goes ahead without.</summary>
+    Friend Shared Sub WithConfigLock(action As Action)
+        Dim gate As Threading.Mutex = Nothing
+        Dim held As Boolean = False
+        Try
+            Try
+                Dim folder As String = My.Settings.cfgPath.ToLowerInvariant().Replace("\"c, "/"c)
+                gate = New Threading.Mutex(False, "Global\LTFSCopyGUI config " & folder.Substring(Math.Max(0, folder.Length - 200)))
+                held = gate.WaitOne(5000)
+            Catch ex As Threading.AbandonedMutexException
+                held = True
+            Catch ex As UnauthorizedAccessException
+            End Try
+            action()
+        Finally
+            If held Then gate.ReleaseMutex()
+            If gate IsNot Nothing Then gate.Dispose()
+        End Try
+    End Sub
+    Public Shared Function GetSerializedText(Optional values As SerializableDictionary(Of String, String) = Nothing) As String
         Dim writer As New XmlSerializer(GetType(SettingImportExport))
         Dim sb As New StringBuilder
         Dim t As New StringWriter(sb)
-        writer.Serialize(t, New SettingImportExport())
+        writer.Serialize(t, New SettingImportExport() With {._toWrite = values})
         Return sb.ToString()
     End Function
     Public Shared Sub LoadFromFile(FileName As String)

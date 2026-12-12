@@ -1266,22 +1266,22 @@ Namespace My
             End Get
         End Property
 
+        ' One process at a time: two saving user.config at the same moment failed with "in use by another process".
+        Public Overrides Sub Save()
+            SettingImportExport.WithConfigLock(Sub() MyBase.Save())
+        End Sub
+
         Private Sub MySettings_SettingsSaving(sender As Object, e As CancelEventArgs) Handles Me.SettingsSaving
             If Not IO.Directory.Exists(cfgPath) Then
                 IO.Directory.CreateDirectory(cfgPath)
             End If
-            IO.File.WriteAllText(cfgFile, SettingImportExport.GetSerializedText())
-            IO.File.WriteAllText(Settings.driveSettingFile, (New TapeUtils()).GetSerializedText())
+            SettingImportExport.SaveShared()
+            ' Edited by hand only. The first save of a start comes before it is read and used to reset it to defaults.
+            If Not IO.File.Exists(driveSettingFile) Then IO.File.WriteAllText(driveSettingFile, (New TapeUtils()).GetSerializedText())
         End Sub
 
         Private Sub MySettings_SettingsLoaded(sender As Object, e As SettingsLoadedEventArgs) Handles Me.SettingsLoaded
-            If IO.File.Exists(cfgFile) Then
-                Try
-                    SettingImportExport.LoadFromFile(cfgFile)
-                Catch ex As Exception
-
-                End Try
-            End If
+            SettingImportExport.LoadShared()
         End Sub
     End Class
 
