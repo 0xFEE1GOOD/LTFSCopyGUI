@@ -14,6 +14,7 @@ Public Class TapeImage
     Public Class SenseData
         Public Shared BlankCheck As Byte() = {&HF0, 0, 8, 0, 0, 0, 0, &H10, 0, 0, 0, 0, 0, 5, 0, 0, &H50, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         Public Shared MediumError As Byte() = {&H70, 0, 3, 0, 0, 0, 0, &H10, 0, 0, 0, 0, &H31, 0, 0, 0, &H50, &H89, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+        Public Shared RemovalPrevented As Byte() = {&H70, 0, 5, 0, 0, 0, 0, &H10, 0, 0, 0, 0, &H53, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         Public Shared NotPresent As Byte() = {&H70, 0, 2, 0, 0, 0, 0, &H10, 0, 0, 0, 0, &H3A, 0, 0, 0, &H94, &H50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         Public Shared NotFound As Byte() = {&H70, 0, 8, 0, 0, 0, 0, &H10, 0, 0, 0, 0, 0, 5, 0, 0, &H34, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         Public Shared FileMark As Byte() = {&HF0, 0, &H80, 0, 8, 0, 0, &H10, 0, 0, 0, 0, 0, 1, 0, 0, &H30, &H21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -359,6 +360,8 @@ Public Class TapeImage
 
         End Try
     End Sub
+    ''' <summary>PREVENT MEDIUM REMOVAL is in force: TapeUtils.LoadEject refuses to eject.</summary>
+    Public RemovalPrevented As Boolean
     Public Function HandleSCSICommand(commandBytes As Byte(), Param As Byte(), dataIn As Byte, dataLen As Integer, ByRef Response As Byte(), ByRef sense As Byte()) As Boolean
         'Handle SCSI Command
         Select Case commandBytes(0)

@@ -359,7 +359,7 @@ Partial Class LTFSWriter
                         SyncLock OperationLock
                             SyncLock TapeUtils.GetSCSIOperationLock(driveHandle)
                                 Try
-                                    TapeUtils.AllowMediumRemoval(driveHandle)
+                                    UnlockTapeIfIndexed()
                                 Catch
                                 End Try
                                 Try

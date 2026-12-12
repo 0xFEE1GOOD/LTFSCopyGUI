@@ -6750,10 +6750,35 @@ Public Class TapeUtils
         Msg.AppendLine(ParseAdditionalSenseCode(CUShort(Add_Code)))
         Return Msg.ToString()
     End Function
-    ' Never lock the cartridge: a hung or killed app would leave it trapped in the drive. Sending ALLOW instead
-    ' also clears a lock left by another program.
+    ''' <summary>Locks the cartridge in the drive: its eject button and eject commands are refused until
+    ''' AllowMediumRemoval or a drive reset. An app that dies leaves it locked; LTFSWriter clears that when it opens the
+    ''' drive. (1.x from 6d2962b to 2.022 sent ALLOW here: the tape was never locked.) True when the drive accepted it.</summary>
     Public Shared Function PreventMediaRemoval(handle As IntPtr, Optional ByVal senseReport As Func(Of Byte(), Boolean) = Nothing) As Boolean
-        Return AllowMediumRemoval(handle, senseReport)
+        Return SetRemovalLock(handle, True, senseReport)
+    End Function
+    Private Shared Function SetRemovalLock(handle As IntPtr, lock As Boolean, senseReport As Func(Of Byte(), Boolean)) As Boolean
+        If DriverTypeSetting = DriverType.TapeStream Then
+            ' the virtual tape keeps the lock, so the no-drive suite sees an eject that forgot to unlock
+            Dim ts As TapeImage = Nothing
+            TapeStreamMapping.MappingTable.TryGetValue(handle, ts)
+            If ts IsNot Nothing Then ts.RemovalPrevented = lock
+            If senseReport IsNot Nothing Then senseReport(If(ts IsNot Nothing, TapeImage.SenseData.NoSense, TapeImage.SenseData.NotPresent))
+            Return ts IsNot Nothing
+        End If
+        ' A command answered with UNIT ATTENTION (tape loaded, drive reset) is not carried out: send it again.
+        For attempt As Integer = 1 To 3
+            Dim answer As Byte() = {}
+            Dim sent As Boolean = SendSCSICommand(handle, {&H1E, 0, 0, 0, CByte(If(lock, 1, 0)), 0}, Nothing, 1,
+                                                  Function(sense As Byte()) As Boolean
+                                                      answer = sense
+                                                      Return True
+                                                  End Function)
+            Dim key As Integer = If(answer.Length > 2, answer(2) And &HF, 0)
+            If sent AndAlso key = 6 AndAlso attempt < 3 Then Continue For
+            If senseReport IsNot Nothing Then senseReport(answer)
+            Return sent AndAlso key <= 1
+        Next
+        Return False
     End Function
     Public Shared Function PreventMediaRemoval(TapeDrive As String, Optional ByVal senseReport As Func(Of Byte(), Boolean) = Nothing) As Boolean
         SyncLock SCSILockManager.GetLock(TapeDrive)
@@ -6765,7 +6790,7 @@ Public Class TapeUtils
         End SyncLock
     End Function
     Public Shared Function AllowMediumRemoval(handle As IntPtr, Optional ByVal senseReport As Func(Of Byte(), Boolean) = Nothing) As Boolean
-        Return SendSCSICommand(handle, {&H1E, 0, 0, 0, 0, 0}, Nothing, 1, senseReport)
+        Return SetRemovalLock(handle, False, senseReport)
     End Function
     Public Shared Function AllowMediumRemoval(TapeDrive As String, Optional ByVal senseReport As Func(Of Byte(), Boolean) = Nothing) As Boolean
         SyncLock SCSILockManager.GetLock(TapeDrive)
@@ -8188,6 +8213,10 @@ Public Class TapeUtils
                 Else
                     Select Case LoadOption
                         Case LoadOption.Eject, LoadOption.Unthread
+                            If ts.RemovalPrevented Then
+                                If senseReport IsNot Nothing Then senseReport(TapeImage.SenseData.RemovalPrevented)
+                                Return False
+                            End If
                             ts.CloseFile()
                             sensedata = TapeImage.SenseData.NoSense
                         Case LoadOption.LoadThreaded
@@ -8227,7 +8256,10 @@ Public Class TapeUtils
                     End If
                     Dim ActiveFrm = ApplicationWheels.GetActiveWindow()
                     Dim dResult As DialogResult
-                    ActiveFrm.Invoke(Sub() dResult = MessageBox.Show(ActiveFrm, $"{My.Resources.ResText_WErrSCSI }{vbCrLf}{ParseSenseData(sensedata)}", My.Resources.ResText_Warning, MessageBoxButtons.AbortRetryIgnore))
+                    Dim lockedHint As String = If(sensedata.Length > 13 AndAlso sensedata(12) = &H53 AndAlso sensedata(13) = 2,
+                        $"{vbCrLf}The tape is locked: its last write was not finished with Safe Eject, or an app died while writing. " &
+                        "Open the tape in the writer and use Safe Eject there (or Force eject to leave the index as it is).", "")
+                    ActiveFrm.Invoke(Sub() dResult = MessageBox.Show(ActiveFrm, $"{My.Resources.ResText_WErrSCSI }{vbCrLf}{ParseSenseData(sensedata)}{lockedHint}", My.Resources.ResText_Warning, MessageBoxButtons.AbortRetryIgnore))
                     Select Case dResult
                         Case DialogResult.Abort
                             Return False

@@ -2045,6 +2045,7 @@ Public Class LTFSWriter
             For openAttempt As Integer = 1 To 40
                 If TapeUtils.OpenTapeDrive(TapeDrive, driveHandle) Then
                     driveOpened = True
+                    TapeUtils.AllowMediumRemoval(driveHandle) ' a lock left by an app that died during a write
                     Exit For
                 End If
                 If openAttempt < 40 Then Thread.Sleep(250)
@@ -3318,6 +3319,19 @@ Public Class LTFSWriter
                     End Try
                 End Sub)
         End If
+    End Sub
+
+    ''' <summary>
+    ''' 2.023: the end of an operation that locked the tape. It stays locked while its newest index is missing from the
+    ''' index partition (the "*" in the title): a tape that leaves the drive in that state loads with an old index. Safe
+    ''' Eject, Force eject and closing the window unlock it.
+    ''' </summary>
+    Private Sub UnlockTapeIfIndexed()
+        If Modified Then
+            PrintMsg("Tape stays locked in the drive until Safe Eject has updated the index partition", LogOnly:=True)
+            Return
+        End If
+        TapeUtils.AllowMediumRemoval(driveHandle)
     End Sub
 
     Private Function TryEjectTape(Optional releaseUnit As Boolean = False) As Boolean
@@ -7781,7 +7795,7 @@ Public Class LTFSWriter
                 Finally
                     If reserved Then
                         Try
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                         Catch
                         End Try
                         Try
@@ -7867,7 +7881,7 @@ Public Class LTFSWriter
                     Finally
                         If reserved Then
                             Try
-                                TapeUtils.AllowMediumRemoval(driveHandle)
+                                UnlockTapeIfIndexed()
                             Catch
                             End Try
                             Try
@@ -7975,7 +7989,7 @@ Public Class LTFSWriter
                     End Try
                     SyncLock OperationLock
                         SyncLock TapeUtils.GetSCSIOperationLock(driveHandle)
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                             TapeUtils.ReleaseUnit(driveHandle)
                         End SyncLock
                     End SyncLock
@@ -9962,7 +9976,8 @@ Public Class LTFSWriter
                     PrintMsg(My.Resources.ResText_PrepW) : BeginDriveStallTracking()
                     TapeUtils.ReserveUnit(driveHandle)
                     tapeUnitReserved = True
-                    TapeUtils.PreventMediaRemoval(driveHandle)
+                    Dim locked As Boolean = TapeUtils.PreventMediaRemoval(driveHandle)
+                    PrintMsg(If(locked, "Tape locked in the drive", "The drive did not accept the tape lock"), LogOnly:=True, IsWarn:=Not locked)
                     mediumRemovalPrevented = True
                     Dim locateResult As Boolean = False
                     LTE = New AutoResetEvent(False)
@@ -11544,7 +11559,7 @@ Public Class LTFSWriter
                     End If
                     If mediumRemovalPrevented Then
                         Try
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                         Catch cleanupEx As Exception
                             Log.Error(cleanupEx, "Allow-medium-removal failed during writer cleanup.")
                         End Try
@@ -15513,7 +15528,7 @@ Public Class LTFSWriter
                              End If
                              If mediumRemovalPrevented Then
                                  Try
-                                     TapeUtils.AllowMediumRemoval(driveHandle)
+                                     UnlockTapeIfIndexed()
                                  Catch
                                  End Try
                              End If
@@ -15639,7 +15654,7 @@ Public Class LTFSWriter
                         ' Always release the drive and the window, also after Cancel (it used to return before this).
                         Dim cancelled As Boolean = StopFlag
                         Try
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                             TapeUtils.ReleaseUnit(driveHandle)
                         Catch
                         End Try
@@ -15938,7 +15953,7 @@ Public Class LTFSWriter
                     Finally
                         If prevented Then
                             Try
-                                TapeUtils.AllowMediumRemoval(driveHandle)
+                                UnlockTapeIfIndexed()
                             Catch
                             End Try
                         End If
@@ -16762,7 +16777,7 @@ Public Class LTFSWriter
                     End If
                     If mediumRemovalPrevented Then
                         Try
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                         Catch cleanupEx As Exception
                             Log.Error(cleanupEx, "Allow-medium-removal failed during compressed writer cleanup.")
                         End Try
@@ -17727,7 +17742,15 @@ Public Class LTFSWriter
             If handleToClose = IntPtr.Zero OrElse handleToClose = New IntPtr(-1) Then
                 closed = True
             Else
-                closed = TapeUtils.CloseTapeDrive(handleToClose, 0)
+                Dim deviceLock As Object = TapeUtils.GetSCSIOperationLock(handleToClose)
+                If Threading.Monitor.TryEnter(deviceLock) Then
+                    Try
+                        TapeUtils.AllowMediumRemoval(handleToClose) ' no window left that could release the tape
+                        closed = TapeUtils.CloseTapeDrive(handleToClose, 0)
+                    Finally
+                        Threading.Monitor.Exit(deviceLock)
+                    End Try
+                End If
             End If
         Catch
         Finally
@@ -17742,6 +17765,7 @@ Public Class LTFSWriter
             Threading.ThreadPool.QueueUserWorkItem(
                 Sub(state As Object)
                     Try
+                        TapeUtils.AllowMediumRemoval(handleToClose)
                         TapeUtils.CloseTapeDrive(handleToClose)
                     Catch
                     End Try
@@ -18531,7 +18555,7 @@ Public Class LTFSWriter
                     End Try
                     SyncLock OperationLock
                         SyncLock TapeUtils.GetSCSIOperationLock(driveHandle)
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                             TapeUtils.ReleaseUnit(driveHandle)
                         End SyncLock
                     End SyncLock
@@ -19292,7 +19316,7 @@ Public Class LTFSWriter
                          End If
                          If mediumRemovalPrevented Then
                              Try
-                                 TapeUtils.AllowMediumRemoval(driveHandle)
+                                 UnlockTapeIfIndexed()
                              Catch cleanupEx As Exception
                                  Log.Error(cleanupEx, "Allow-medium-removal failed during hard-drive writer cleanup.")
                              End Try
@@ -19411,7 +19435,7 @@ Public Class LTFSWriter
                     End Try
                     SyncLock OperationLock
                         SyncLock TapeUtils.GetSCSIOperationLock(driveHandle)
-                            TapeUtils.AllowMediumRemoval(driveHandle)
+                            UnlockTapeIfIndexed()
                             TapeUtils.ReleaseUnit(driveHandle)
                         End SyncLock
                     End SyncLock
