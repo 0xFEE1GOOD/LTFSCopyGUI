@@ -110,6 +110,7 @@ Friend NotInheritable Class UiStyle
             Hooked.Add(form, baseFont)
         End SyncLock
         AddHandler form.Load, Sub(s, e) OnLoaded(form, baseFont)
+        KeepPinned(form)
     End Sub
 
     Private Shared Sub Restyle(form As Form, baseFont As Font)
@@ -170,10 +171,167 @@ Friend NotInheritable Class UiStyle
         Try
             FitTexts(form)
             AlignCommandBar(form)
+            Dim pins As PinSet = Nothing
+            If Pinned.TryGetValue(form, pins) Then MeasurePins(form, pins, 96.0F / form.DeviceDpi)
         Catch
             ' cosmetic only
         End Try
     End Sub
+
+    ' ---- controls pinned to the right or bottom edge, or centred, when the screen scaling changes -----------------
+    ' A remote desktop reconnect can switch the session to another screen size and scaling and back. Windows then
+    ' resizes a maximised window first and announces the new scaling afterwards. WinForms answers by scaling the
+    ' controls, although the window itself does not scale, and measures the gaps of anchored controls against that
+    ' mismatch. The gaps stay wrong (the writer's tree, list and chart moved off the screen and covered the menu) and
+    ' each further switch adds to it. So the gaps are measured just before WinForms scales, while they are right, and
+    ' put back once it is done. Everything here is caught: a layout must never stop a running write.
+
+    ''' <summary>The pinned controls of one window, with their gaps to the parent's edges (left, top, right, bottom)
+    ''' and the distance of their middle from the parent's (across, down), in 96-dpi units.</summary>
+    Private NotInheritable Class PinSet
+        Public ReadOnly Gaps As New Dictionary(Of Control, Single())()
+        ''' <summary>The fixed column widths, then row heights, of table layouts (-1 = not fixed). WinForms scales a fixed
+        ''' column by its width on the screen, which is wrong for one stretched over the rest of the table.</summary>
+        Public ReadOnly Tables As New Dictionary(Of TableLayoutPanel, Single())()
+        ''' <summary>The scaling changed and the gaps are not (all) back yet; do not measure them now.</summary>
+        Public Pending As Boolean
+        ''' <summary>The window was minimised, or too small for the gaps: try again when its size changes.</summary>
+        Public Retry As Boolean
+    End Class
+
+    Private Shared ReadOnly Pinned As New ConditionalWeakTable(Of Form, PinSet)()
+
+    Private Shared Sub KeepPinned(form As Form)
+        Dim pins As New PinSet()
+        Pinned.Add(form, pins)
+        ' raised before WinForms scales the controls
+        AddHandler form.DpiChanged,
+            Sub(s, e)
+                If e.DeviceDpiNew = e.DeviceDpiOld Then Return
+                Try
+                    If Not pins.Pending AndAlso form.WindowState <> FormWindowState.Minimized Then MeasurePins(form, pins, 96.0F / e.DeviceDpiOld)
+                    pins.Pending = True
+                    form.BeginInvoke(Sub() PutBack(form, pins))
+                Catch
+                    ' cosmetic only
+                End Try
+            End Sub
+        AddHandler form.SizeChanged,
+            Sub(s, e)
+                If Not pins.Retry OrElse form.WindowState = FormWindowState.Minimized Then Return
+                pins.Retry = False
+                Try
+                    form.BeginInvoke(Sub() PutBack(form, pins))
+                Catch
+                    ' cosmetic only
+                End Try
+            End Sub
+    End Sub
+
+    ''' <summary>Layout panels place their children themselves.</summary>
+    Private Shared Function PlacesChildren(parent As Control) As Boolean
+        Return TypeOf parent Is TableLayoutPanel OrElse TypeOf parent Is FlowLayoutPanel OrElse TypeOf parent Is ToolStrip
+    End Function
+
+    Private Shared Function IsPinned(c As Control) As Boolean
+        Return c.Dock = DockStyle.None AndAlso c.Anchor <> (AnchorStyles.Top Or AnchorStyles.Left)
+    End Function
+
+    Private Shared Function Stretches(c As Control, sideA As AnchorStyles, sideB As AnchorStyles) As Boolean
+        Return (c.Anchor And sideA) <> 0 AndAlso (c.Anchor And sideB) <> 0
+    End Function
+
+    Private Shared Sub MeasurePins(parent As Control, pins As PinSet, toLogical As Single)
+        If TypeOf parent Is ToolStrip Then Return
+        Dim table As TableLayoutPanel = TryCast(parent, TableLayoutPanel)
+        If table IsNot Nothing Then
+            pins.Tables(table) = table.ColumnStyles.Cast(Of ColumnStyle)().Select(Function(x) If(x.SizeType = SizeType.Absolute, x.Width * toLogical, -1.0F)).Concat(
+                                 table.RowStyles.Cast(Of RowStyle)().Select(Function(x) If(x.SizeType = SizeType.Absolute, x.Height * toLogical, -1.0F))).ToArray()
+        End If
+        Dim room As Rectangle = parent.DisplayRectangle
+        For Each c As Control In parent.Controls
+            If Not PlacesChildren(parent) AndAlso IsPinned(c) Then
+                ' squeezed to nothing (or to its minimum) by a small window: its gaps say nothing, keep the ones known
+                Dim squeezed As Boolean = (Stretches(c, AnchorStyles.Left, AnchorStyles.Right) AndAlso c.Width <= c.MinimumSize.Width) OrElse
+                                          (Stretches(c, AnchorStyles.Top, AnchorStyles.Bottom) AndAlso c.Height <= c.MinimumSize.Height)
+                If Not squeezed Then pins.Gaps(c) = {(c.Left - room.Left) * toLogical, (c.Top - room.Top) * toLogical,
+                                                     (room.Right - c.Right) * toLogical, (room.Bottom - c.Bottom) * toLogical,
+                                                     (c.Left + c.Right - room.Left - room.Right) / 2.0F * toLogical,
+                                                     (c.Top + c.Bottom - room.Top - room.Bottom) / 2.0F * toLogical}
+            End If
+            If c.HasChildren Then MeasurePins(c, pins, toLogical)
+        Next
+    End Sub
+
+    Private Shared Sub PutBack(form As Form, pins As PinSet)
+        Try
+            If form.IsDisposed OrElse Not form.IsHandleCreated OrElse Not pins.Pending Then Return
+            Dim fits As Boolean = form.WindowState <> FormWindowState.Minimized AndAlso PutBackIn(form, pins, form.DeviceDpi / 96.0F)
+            pins.Pending = Not fits
+            pins.Retry = Not fits
+        Catch
+            pins.Pending = False ' cosmetic only
+        End Try
+    End Sub
+
+    ''' <summary>Parents first: their size decides where the children go. False when a control had no room.</summary>
+    Private Shared Function PutBackIn(parent As Control, pins As PinSet, scale As Single) As Boolean
+        If TypeOf parent Is ToolStrip Then Return True
+        Dim fits As Boolean = True
+        Dim placed As Boolean = PlacesChildren(parent)
+        Dim table As TableLayoutPanel = TryCast(parent, TableLayoutPanel)
+        Dim fixedSizes As Single() = Nothing
+        parent.SuspendLayout() ' no layout by the old gaps in between
+        Try
+            If table IsNot Nothing AndAlso pins.Tables.TryGetValue(table, fixedSizes) AndAlso fixedSizes.Length = table.ColumnStyles.Count + table.RowStyles.Count Then
+                For i As Integer = 0 To fixedSizes.Length - 1
+                    If fixedSizes(i) < 0.0F Then Continue For
+                    If i < table.ColumnStyles.Count Then
+                        table.ColumnStyles(i).Width = fixedSizes(i) * scale
+                    Else
+                        table.RowStyles(i - table.ColumnStyles.Count).Height = fixedSizes(i) * scale
+                    End If
+                Next
+            End If
+            For Each c As Control In parent.Controls
+                Dim gap As Single() = Nothing
+                If Not placed AndAlso IsPinned(c) AndAlso pins.Gaps.TryGetValue(c, gap) Then
+                    Dim room As Rectangle = parent.DisplayRectangle
+                    Dim r As Rectangle = c.Bounds
+                    If (c.Anchor And AnchorStyles.Right) <> 0 Then
+                        Dim right As Integer = room.Right - CInt(gap(2) * scale)
+                        If (c.Anchor And AnchorStyles.Left) <> 0 Then r.X = room.Left + CInt(gap(0) * scale) Else r.X = right - r.Width
+                        r.Width = right - r.X
+                    ElseIf (c.Anchor And AnchorStyles.Left) = 0 Then
+                        r.X = CInt((room.Left + room.Right) / 2.0F + gap(4) * scale - r.Width / 2.0F)
+                    End If
+                    If (c.Anchor And AnchorStyles.Bottom) <> 0 Then
+                        Dim bottom As Integer = room.Bottom - CInt(gap(3) * scale)
+                        If (c.Anchor And AnchorStyles.Top) <> 0 Then r.Y = room.Top + CInt(gap(1) * scale) Else r.Y = bottom - r.Height
+                        r.Height = bottom - r.Y
+                    ElseIf (c.Anchor And AnchorStyles.Top) = 0 Then
+                        r.Y = CInt((room.Top + room.Bottom) / 2.0F + gap(5) * scale - r.Height / 2.0F)
+                    End If
+                    If r.Width <= 0 OrElse r.Height <= 0 Then
+                        fits = False
+                    ElseIf r <> c.Bounds Then
+                        ' WinForms keeps the old (wrong) gap of a control that ends past its parent's edge, which rounding can
+                        ' cause by a pixel: put it inside first
+                        If r.Right > room.Right OrElse r.Bottom > room.Bottom Then
+                            c.Location = New Point(Math.Min(r.X, room.Right - c.Width), Math.Min(r.Y, room.Bottom - c.Height))
+                        End If
+                        c.Bounds = r
+                    End If
+                End If
+            Next
+        Finally
+            parent.ResumeLayout(True)
+        End Try
+        For Each c As Control In parent.Controls
+            If c.HasChildren AndAlso Not PutBackIn(c, pins, scale) Then fits = False
+        Next
+        Return fits
+    End Function
 
     ''' <summary>
     ''' LTFSCopyGUI's command bar sits in the menu bar's row but is a little taller; the menu bar grows to the same
